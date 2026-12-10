@@ -25,6 +25,7 @@ char *s_err,     // If color is supported => errmsg in red
      *s_warn,    // warnings in yellow
 	 *s_ok,		 // OK
      *s_norm;    // return to normal
+uint8_t *startsec;
 
 void usage( char *cmd) {
 	fprintf( stderr, "Usage: %s [-h] => this help\n", cmd);
@@ -88,15 +89,14 @@ int delete_file( char *name) {
 int insert_file( char *name, int replace) {
   struct Entry *entry; // directory entry
   int retval;        // Return value
-  int i, j, k;       // loo indexes
+  int i, j, k;       // general loop indexes
+  int file_index;	 // file entry number in Flex directory
 
   char *fname;       // Unix file name
   char filename[10]; // Flex file name
   char extension[4]; // Flex file extension
   char *ext;
   FILE *f_in;        // Original Unix file name
-  int fsize;         // Size of file
-  int random;        // Copy random file ?
   int nbf;           // Number of blocs needed to copy
   char magic[13];    // fila start with "" if random
   uint8_t cfsec, cftrk;
@@ -164,10 +164,10 @@ int insert_file( char *name, int replace) {
   strcpy( ffname, filename);
   strcat( ffname, ".");
   strcat( ffname, extension);
-  k = 0;
-  while (strcmp( file[k].name, ffname) != 0 && k < nslot)
-	 k++;
-  if (k != nslot)
+  file_index = 0;
+  while (strcmp( file[file_index].name, ffname) != 0 && file_index < nslot)
+	 file_index++;
+  if (file_index != nslot)
 	if (replace == 0)
       return 0x20;
 	else if (delete_file( fname))
@@ -192,10 +192,10 @@ int insert_file( char *name, int replace) {
 	return 0x40;
   }
 
-  // Test if a file saved by fldump or flread is random
+  // Compute nb of blocs needed on Flex disk
   
   nbf = inbuf.st_size / 252;
-  if (fsize % 252 != 0) {
+  if (inbuf.st_size % 252 != 0) {
 	nbf++;
 	retval |= 8;
 	if (verbose > 1)
@@ -206,37 +206,38 @@ int insert_file( char *name, int replace) {
 
 // Find first free directory entry, or first deleted entry
   if (ndel + nfile == nslot)
- 	k = nslot;
+ 	file_index = nslot;
   else
-    k = 0;
-  while (k < nslot && file[k].flags != 0)
-	k++;
-  if (k == nslot) {
-	k = 0;
-	while (k < nslot && (file[k].flags & 0x10) != 0x10)
-	  k++;
+    file_index = 0;
+  while (file_index < nslot && file[file_index].flags != 0)
+	file_index++;
+  if (file_index == nslot) {
+	file_index = 0;
+	while (file_index < nslot && (file[file_index].flags & 0x10) != 0x10)
+	  file_index++;
   }
-  if (k == nslot)
+// No more entry
+  if (file_index == nslot)
 	return 0x10;
-  if ((file[k].flags & 0x10) != 0x10)
+  if ((file[file_index].flags & 0x10) != 0x10)
 	ndel--;
 
 // Update directory entry found and Sir
   nfile++;
-  entry = (struct Entry *)file[k].pos;
+  entry = (struct Entry *)file[file_index].pos;
 
   disk.freesec -= nbf;
   disk.dsk[0x221] = (uint8_t) (disk.freesec / 256);
   disk.dsk[0x222] = (uint8_t) (disk.freesec % 256);
 
 // Fill name, length, start sector (first of free list), and date
-  file[k].length = nbf;
+  file[file_index].length = nbf;
   entry->length[1] = nbf & 0xFF;
   if (nbf > 256)
 	entry->length[0] = (uint8_t) (nbf / 256);
 
-  strcpy( file[k].name, ffname);
-  file[k].flags = 1;
+  strcpy( file[file_index].name, ffname);
+  file[file_index].flags = 1;
 
   strcpy (entry->name, filename);
   for (i = strlen( filename); i < 8; i++)
@@ -246,46 +247,54 @@ int insert_file( char *name, int replace) {
 	entry->ext[i] = 0;
 
   ftime = localtime( &inbuf.st_mtime);
-  file[k].day = (uint8_t) ftime->tm_mday;
-  entry->f_day = file[k].day;
-  file[k].month = (uint8_t) ftime->tm_mon + 1;
-  entry->f_month = file[k].month;
-  file[k].year = (uint8_t) ftime->tm_year;
-  entry->f_year = (uint8_t)(file[k].year & 0xFF);
+  file[file_index].day = (uint8_t) ftime->tm_mday;
+  entry->f_day = file[file_index].day;
+  file[file_index].month = (uint8_t) ftime->tm_mon + 1;
+  entry->f_month = file[file_index].month;
+  file[file_index].year = (uint8_t) ftime->tm_year;
+  entry->f_year = (uint8_t)(file[file_index].year & 0xFF);
 
   cftrk = disk.dsk[0x21d];
   cfsec = disk.dsk[0x21e];
-  file[k].start_trk = cftrk;
-  file[k].start_sec = cfsec;
+  file[file_index].start_trk = cftrk;
+  file[file_index].start_sec = cfsec;
   entry->first_trk = cftrk;
   entry->first_sec = cfsec;
   current_sector = ts2pos( cftrk, cfsec);
-
+  startsec = current_sector;
 // Copy sectors.
   for (i = 0; i < nbf; i++) {
 	for (k = 2; k < SECSIZE; k++)	// Clean sector
 	  current_sector[k] = 0;
 	j=fread( current_sector + 4, 1, 252, f_in);
-// If random file, manage differently the 2 first sectors
+    // Test if a file saved by fldump or flread is random
+    // If random file, manage differently the 2 first sectors
 	if (i == 0 && strcmp( current_sector + 4, "#FLEX##RAND#") == 0) {
-      file[k].random = 2;
+      file[file_index].random = 2;
       entry->flags = 2;
 	  for (k = 4; k < 16; k++)
 		current_sector[k] = 0;
 	  current_sector = ts2pos( current_sector[0], current_sector[1]);
 	  continue;
+	} else {
+      file[file_index].random = 0;
 	}
+
 	if (i > 1 || entry->flags == 0) {
 	  current_sector[3] = (uint8_t) ((i + 1 - entry->flags) & 0xFF);
 	  if (i > 255)
-		current_sector[2] = (uint8_t) (((i + 1 - entry->flags) % 256) & 0xFF);
+		current_sector[2] = (uint8_t) (((i + 1 - entry->flags) / 256) & 0xFF);
 	}
+if (i == 0)
+printf( "start file : Ox%02x, 0x%02x, 0x%02x, 0x%02x\n", startsec[4], startsec[5], startsec[6], startsec[7]);
 	if (i < nbf - 1) {
 	  cftrk = current_sector[0];
 	  cfsec = current_sector[1];
 	  current_sector = ts2pos( cftrk, cfsec);
 	}
   }
+
+printf( "end file : Ox%02x, 0x%02x, 0x%02x, 0x%02x\n", startsec[4], startsec[5], startsec[6], startsec[7]);
 
 // Update free sector list start, update link of file's last sector
 	  entry->last_trk = cftrk;
@@ -294,9 +303,10 @@ int insert_file( char *name, int replace) {
       disk.dsk[0x21e] = current_sector[1];
 	  current_sector[0] = 0;
 	  current_sector[1] = 0;
+printf( "updated file : Ox%02x, 0x%02x, 0x%02x, 0x%02x\n", startsec[4], startsec[5], startsec[6], startsec[7]);
 
 // If random file, verify sectors continuity and update first 2 sectors
-	  if (random) {
+	  if (file[file_index].random) {
 		current_sector = ts2pos( entry->first_trk, entry->first_sec);	// index sector
 		base = current_sector + 4;
 		ibloc = ts2blk( current_sector[0], current_sector[1]);
@@ -325,6 +335,7 @@ int insert_file( char *name, int replace) {
 		base[2] = k;
 	  }
 	  fclose( f_in);
+printf( "close input file : Ox%02x, 0x%02x, 0x%02x, 0x%02x\n", startsec[4], startsec[5], startsec[6], startsec[7]);
 	  return retval;
 }
 
@@ -501,6 +512,7 @@ int main( int argc, char **argv)
 					 }
 		}
 	}
+printf( "copy done : Ox%02x, 0x%02x, 0x%02x, 0x%02x\n", startsec[4], startsec[5], startsec[6], startsec[7]);
     retval |= done;
   }
 
